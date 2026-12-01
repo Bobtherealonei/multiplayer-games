@@ -40,12 +40,13 @@
 //       maxClaimLength: characters of a claim written from a profile
 //     }
 //     debate: {
-//       rounds:                  rounds per debate (two turns each)
-//       turnSeconds:             time a debater has for their turn
-//       maxTurnLength:           characters per turn
+//       maxTurnLength:           characters per message, 500 at most (the
+//                                judge is told messages are 500 or fewer)
 //       maxAudienceLength:       characters per audience-chat message
 //       audienceCooldownSeconds: gap between one spectator's messages
 //     }
+//   The one-on-one format itself (5 messages each, 24 hours to reply, a
+//   reminder with 3 hours left) is fixed in social/debates.js.
 
 const { getDb } = require('./firestoreClient');
 const { isValidTimeZone } = require('./timeUtil');
@@ -76,7 +77,7 @@ const SCHEMA = {
     filterAllowWords: { type: 'words', default: [] }
   },
   live: {
-    messageCooldownSeconds: { type: 'number', default: 10, range: [0, 600] },
+    messageCooldownSeconds: { type: 'number', default: 5, range: [0, 600] },
     maxMessageLength: { type: 'int', default: 500, range: [1, 5000] },
     historyPageSize: { type: 'int', default: 50, range: [10, 200] },
     sideCooldownMs: { type: 'number', default: 1000, range: [0, 60 * 1000] },
@@ -89,9 +90,7 @@ const SCHEMA = {
     maxClaimLength: { type: 'int', default: 200, range: [10, 1000] }
   },
   debate: {
-    rounds: { type: 'int', default: 3, range: [1, 10] },
-    turnSeconds: { type: 'number', default: 120, range: [1, 3600] },
-    maxTurnLength: { type: 'int', default: 500, range: [1, 5000] },
+    maxTurnLength: { type: 'int', default: 500, range: [1, 500] },
     maxAudienceLength: { type: 'int', default: 300, range: [1, 2000] },
     audienceCooldownSeconds: { type: 'number', default: 2, range: [0, 600] }
   }
@@ -158,8 +157,8 @@ function _resetCacheForTests() {
   override = null;
 }
 
-// Tests pin the config (for example a 2-second turn) instead of writing to
-// the shared settings doc.
+// Tests pin the config (for example no cooldowns) instead of writing to the
+// shared settings doc.
 function _setForTests(raw) {
   override = raw ? normalize(raw) : null;
 }

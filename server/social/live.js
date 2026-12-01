@@ -4,9 +4,13 @@
 //   dailyTopics/{YYYY-MM-DD}                     (see dailyTopic.js) + supportCount, opposeCount, messageCount
 //   dailyTopics/{date}/sides/{uid}               { side 'support' | 'oppose', updatedAt }
 //   dailyTopics/{date}/liveMessages/{id}
-//     id, userId, side (the author's side when they wrote it), text, createdAt,
-//     agreeCount, replyTo { id, userId, text } | null,
-//     kind 'message' | 'challenge' (+ challengeId for a "Challenge sent" card)
+//     id, userId, side (the author's side when they wrote it), text,
+//     mentions [{ handle, userId }], createdAt, agreeCount,
+//     replyTo { id, userId, text } | null,
+//     kind 'message' | 'challenge' (+ challengeId: the debate card of a
+//     one-on-one debate that started from a message here. It is added when
+//     the challenge is accepted and only ever sent as a debate card; a
+//     challenge that was not accepted shows nothing in the stream.)
 //   dailyTopics/{date}/liveMessages/{id}/agrees/{uid}   { createdAt }
 //
 // The topic changes at midnight in the configured timezone (US Central).
@@ -14,7 +18,7 @@
 // shows up in the archive.
 //
 // Spam guard, all enforced here:
-//   • one message every `live.messageCooldownSeconds` (10 s) per user;
+//   • one message every `live.messageCooldownSeconds` (5 s) per user;
 //   • a user can't post a message identical to one they already posted today;
 //   • nobody can post a message identical to one posted in the last minute.
 // "Identical" ignores case, accents, punctuation and spacing.
@@ -32,12 +36,14 @@
 //   adminTopics                                   → { today, topics }    (admins)
 //   adminTopicSave   { date, statement, category? }
 //   adminTopicDelete { date }
-//   server → `live:{topicId}`: liveMessage, liveAgree, liveRemoved, liveChallenge
+//   server → `live:{topicId}`: liveMessage, liveAgree, liveRemoved, liveDebate { topicId, debate }
+//   A stream entry is a message (kind 'message') or a debate card (kind 'debate', with `debate`).
 //   server → everyone: liveCounts { topicId, support, oppose, debating }, liveTopicChanged { topic }
 
 const core = require('./core');
 const dailyTopic = require('../dailyTopic');
 const notifications = require('./notifications');
+const mentions = require('./mentions');
 const { shiftDayKey } = require('../timeUtil');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -95,34 +101,40 @@ async function hydrate(topicId, docs, viewerId) {
   if (!docs.length) return [];
   const db = core.requireDb();
   const blocked = await core.blockedBy(viewerId);
-  const visible = docs.filter((d) => d.kind === 'challenge' || !blocked.has(d.userId));
+  const isCard = (d) => d.kind === 'challenge';
+  const visible = docs.filter((d) => isCard(d) || !blocked.has(d.userId));
   if (!visible.length) return [];
 
-  const cardIds = visible.filter((d) => d.kind === 'challenge' && d.challengeId).map((d) => d.challengeId);
+  const cardIds = visible.filter((d) => isCard(d) && d.challengeId).map((d) => d.challengeId);
   const [users, agreeSnaps, cards] = await Promise.all([
     core.getUsers(visible.flatMap((d) => [d.userId, d.replyTo && d.replyTo.userId])),
     db.getAll(...visible.map((d) => agreeRef(topicId, d.id, viewerId))),
-    cardIds.length ? require('./challenges').wireMany(cardIds, viewerId) : new Map()
+    cardIds.length ? require('./challenges').cardsFor(cardIds) : new Map()
   ]);
 
   return visible
-    .map((d, i) => ({
-      id: d.id,
-      topicId,
-      kind: d.kind || 'message',
-      author: users.get(d.userId),
-      side: validSide(d.side),
-      text: d.text || '',
-      createdAt: d.createdAt || core.idTime(d.id),
-      agreeCount: core.count(d.agreeCount),
-      agreed: agreeSnaps[i].exists,
-      replyTo:
-        d.replyTo && !blocked.has(d.replyTo.userId)
-          ? { id: d.replyTo.id, author: users.get(d.replyTo.userId), text: d.replyTo.text || '' }
-          : null,
-      challenge: d.kind === 'challenge' ? cards.get(d.challengeId) || null : null
-    }))
-    .filter((m) => m.kind !== 'challenge' || m.challenge);
+    .map((d, i) => {
+      // A card is only ever the debate of an accepted challenge.
+      const debate = isCard(d) ? cards.get(d.challengeId) || null : null;
+      return {
+        id: d.id,
+        topicId,
+        kind: isCard(d) ? 'debate' : 'message',
+        author: users.get(d.userId),
+        side: validSide(d.side),
+        text: d.text || '',
+        mentions: mentions.wire(d.mentions),
+        createdAt: d.createdAt || core.idTime(d.id),
+        agreeCount: core.count(d.agreeCount),
+        agreed: agreeSnaps[i].exists,
+        replyTo:
+          d.replyTo && !blocked.has(d.replyTo.userId)
+            ? { id: d.replyTo.id, author: users.get(d.replyTo.userId), text: d.replyTo.text || '' }
+            : null,
+        debate
+      };
+    })
+    .filter((m) => m.kind !== 'debate' || (m.debate && !blocked.has(m.debate.a.id) && !blocked.has(m.debate.b.id)));
 }
 
 // One page, newest at the bottom; `next` is the cursor for older messages.
@@ -150,10 +162,13 @@ function pushCounts(io, topicId) {
   });
 }
 
-/** Adds the "Challenge sent" card to the stream. */
-async function addChallengeCard(io, { topicId, challengeId, fromId }) {
+/**
+ * Adds a debate card to the stream: a challenge that started from a message
+ * here was accepted. `card` is the debate as challenges.js describes it.
+ */
+async function addDebateCard(io, { topicId, challengeId, fromId, card }) {
   const now = Date.now();
-  const card = {
+  const entry = {
     id: core.newId(now),
     userId: fromId,
     side: null,
@@ -164,22 +179,32 @@ async function addChallengeCard(io, { topicId, challengeId, fromId }) {
     kind: 'challenge',
     challengeId
   };
-  await messagesRef(topicId).doc(card.id).create(card);
+  await messagesRef(topicId).doc(entry.id).create(entry);
   if (io) {
-    const [wire] = await hydrate(topicId, [card], fromId);
-    if (wire) {
-      io.to(room(topicId)).emit('liveMessage', {
+    io.to(room(topicId)).emit('liveMessage', {
+      topicId,
+      message: {
+        id: entry.id,
         topicId,
-        message: { ...wire, agreed: false, challenge: { ...wire.challenge, reminding: false } }
-      });
-    }
+        kind: 'debate',
+        author: card.a,
+        side: null,
+        text: '',
+        mentions: [],
+        createdAt: now,
+        agreeCount: 0,
+        agreed: false,
+        replyTo: null,
+        debate: card
+      }
+    });
   }
-  return card.id;
+  return entry.id;
 }
 
-/** Tells the stream that a challenge shown in it changed. */
-function pushChallenge(io, topicId, challenge) {
-  if (io && topicId) io.to(room(topicId)).emit('liveChallenge', { topicId, challenge });
+/** Tells the stream the latest state of a debate whose card is in it. */
+function pushDebate(io, topicId, debate) {
+  if (io && topicId) io.to(room(topicId)).emit('liveDebate', { topicId, debate });
 }
 
 // ── A deleted account ──────────────────────────────────────────────────────
@@ -381,7 +406,7 @@ function register({ io, socket, on, userId }) {
     if (parent && parent.kind !== 'challenge') await core.assertNoBlock(userId, parent.userId);
 
     // Spam guard: the clock first, then the two "already said" checks. A
-    // refused message gives the slot back, so only a sent one costs 10 s.
+    // refused message gives the slot back, so only a sent one costs 5 s.
     const cooldownMs = cfg.messageCooldownSeconds * 1000;
     const wait = await core.cooldown('live', userId, cooldownMs);
     if (wait > 0) throw core.clientError('rate_limited', { retryInMs: wait });
@@ -412,6 +437,7 @@ function register({ io, socket, on, userId }) {
         userId,
         side,
         text,
+        mentions: await mentions.resolve(text),
         createdAt: now,
         agreeCount: 0,
         replyTo:
@@ -448,6 +474,14 @@ function register({ io, socket, on, userId }) {
         text: core.clip(text, 140)
       });
     }
+    // The person replied to has just been told.
+    mentions.notify(io, message.mentions, {
+      actorId: userId,
+      skip: [message.replyTo && message.replyTo.userId],
+      topicId: topic.id,
+      messageId: message.id,
+      text: core.clip(text, 140)
+    });
     return { message: wire, cooldownMs };
   });
 
@@ -639,4 +673,4 @@ function register({ io, socket, on, userId }) {
   });
 }
 
-module.exports = { register, start, stop, addChallengeCard, pushChallenge, removeUser, room };
+module.exports = { register, start, stop, addDebateCard, pushDebate, removeUser, room };

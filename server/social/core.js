@@ -339,6 +339,7 @@ module.exports = {
   HANDLE_RE,
   DAY_KEY_RE,
   ROOM_ALL,
+  PERMANENT_ADMIN_EMAILS,
   userRoom,
   clientError,
   serviceError,

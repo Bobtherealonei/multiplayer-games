@@ -108,6 +108,8 @@ function register({ io, on, userId }) {
     batch.set(chatRef, meta, { merge: true });
     await batch.commit();
 
+    // A push to their device only. Unread messages are counted in Chats,
+    // not in the notification list.
     notifications.notify(io, toId, {
       type: 'message',
       actorId: userId,
@@ -132,8 +134,6 @@ function register({ io, on, userId }) {
     unread.docs.forEach((d) => batch.update(d.ref, { isRead: true }));
     batch.set(snap.ref, { unread: { [userId]: 0 } }, { merge: true });
     await batch.commit();
-    // The matching "new message" notification is now read too.
-    await notifications.markKeyRead(io, userId, 'message', snap.id);
     return {};
   });
 }

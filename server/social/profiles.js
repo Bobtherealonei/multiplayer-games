@@ -92,7 +92,7 @@ async function resolveUid(db, payload) {
 async function loadProfile(uid, viewerId) {
   const db = core.requireDb();
   const mine = viewerId === uid;
-  const [snap, counts, edges, block, activeDebateId] = await Promise.all([
+  const [snap, counts, edges, block, activeDebate] = await Promise.all([
     profileRef(db, uid).get(),
     followCounts(db, uid),
     mine
@@ -102,7 +102,7 @@ async function loadProfile(uid, viewerId) {
           profileRef(db, viewerId).collection('followers').doc(uid)
         ),
     mine ? null : core.blockBetween(viewerId, uid),
-    core.redis.get(`duel:active:${uid}`)
+    require('./debates').activeSummary(uid)
   ]);
   if (!snap.exists) throw core.clientError('not_found');
   const data = snap.data() || {};
@@ -117,7 +117,9 @@ async function loadProfile(uid, viewerId) {
     followsMe: !mine && edges[1].exists,
     isBlocked: block === 'blocked_by_you',
     blockedMe: block === 'blocked_by_them',
-    activeDebateId: activeDebateId || null
+    // The one-on-one debate they are in right now, with whose turn it is.
+    activeDebateId: activeDebate ? activeDebate.id : null,
+    activeDebate
   };
 }
 
@@ -264,7 +266,7 @@ function register({ io, socket, on, userId }) {
         account.profileComplete ? loadProfile(userId, userId).catch(() => null) : null,
         account.profileComplete ? false : phoneNumber().then((p) => !core.isUSPhone(p)),
         core.blockedBy(userId),
-        notifications.unreadCount(userId)
+        notifications.unreadCounts(userId)
       ]);
       return {
         me,
@@ -272,6 +274,7 @@ function register({ io, socket, on, userId }) {
         needsPhone,
         isAdmin: account.isAdmin,
         blockedIds: [...blocked],
+        // { activity, challenges, total }: one count per Notifications tab.
         unreadNotifications: unread,
         limits: {
           post: cfg.content.maxPostLength,

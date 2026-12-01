@@ -1,21 +1,29 @@
 // social/comments.js — the thread under a post: comments, one level of
-// replies, comment likes, and the "Challenge sent" cards.
+// replies, comment likes, and the debate cards of the one-on-one debates
+// that started there.
 //
 //   comments/{id}
 //     id, postId, parentId (null for a top-level comment), depth (0 | 1),
-//     authorId, text, createdAt (ms), likeCount, replyCount,
-//     kind 'comment' | 'challenge' (+ challengeId for a challenge card)
+//     authorId, text, mentions [{ handle, userId }], createdAt (ms),
+//     likeCount, replyCount, kind 'comment'
 //   commentLikes/{commentId}_{uid}   { commentId, postId, userId, createdAt }
 //
 // A reply to a reply is attached to the same top-level comment, so there is
-// only ever one level of nesting. A post's commentCount counts comments and
-// replies, not challenge cards.
+// only ever one level of nesting.
+//
+// Debate cards are not stored here. A challenge shows nothing in the thread
+// until it is accepted; from then on its card is read from the challenge
+// itself (social/challenges.js `postCards`) and sent with the thread as
+// `debates`. Each card says where it belongs: under the post, or under one
+// comment (`source.commentId`). Documents of kind 'challenge' are the
+// "Challenge sent" cards from before challenges were private; they are
+// never sent to anyone.
 //
 // While a thread is open the socket sits in the room `post:{postId}` and
 // gets `threadEvent` for every change.
 //
 // Socket events:
-//   threadOpen     { postId }                  → { post, items, next } and joins the room
+//   threadOpen     { postId }                  → { post, items, next, debates } and joins the room
 //   threadClose    { postId }
 //   comments       { postId, cursor }          → { items, next }
 //   commentCreate  { postId, parentId?, text } → { comment }
@@ -24,11 +32,12 @@
 //   profileReplies { userId, cursor? }         → { items, next }
 //   threadEvent    (server → room) { postId, type, … }
 //     type 'comment' { comment } | 'commentRemoved' { commentId, parentId }
-//        | 'commentLike' { commentId, likeCount } | 'challenge' { challenge }
+//        | 'commentLike' { commentId, likeCount } | 'debate' { debate }
 
 const core = require('./core');
 const posts = require('./posts');
 const notifications = require('./notifications');
+const mentions = require('./mentions');
 
 const COMMENTS = 'comments';
 const LIKES = 'commentLikes';
@@ -48,35 +57,30 @@ async function hydrate(docs, viewerId) {
   if (!docs.length) return [];
   const db = core.requireDb();
   const blocked = await core.blockedBy(viewerId);
-  const visible = docs.filter((d) => d.kind === 'challenge' || !blocked.has(d.authorId));
+  const visible = docs.filter((d) => d.kind !== 'challenge' && !blocked.has(d.authorId));
   if (!visible.length) return [];
 
-  const cardIds = visible.filter((d) => d.kind === 'challenge' && d.challengeId).map((d) => d.challengeId);
-  const [users, likeSnaps, cards] = await Promise.all([
+  const [users, likeSnaps] = await Promise.all([
     core.getUsers(visible.map((d) => d.authorId)),
-    db.getAll(...visible.map((d) => likeRef(d.id, viewerId))),
-    cardIds.length ? require('./challenges').wireMany(cardIds, viewerId) : new Map()
+    db.getAll(...visible.map((d) => likeRef(d.id, viewerId)))
   ]);
   // A comment whose author has no profile: the account was probably deleted.
   visible.forEach((d) => {
-    if (d.kind !== 'challenge' && users.get(d.authorId).missing) require('./purge').consider(d.authorId);
+    if (users.get(d.authorId).missing) require('./purge').consider(d.authorId);
   });
 
-  return visible
-    .map((d, i) => ({
-      id: d.id,
-      postId: d.postId,
-      parentId: d.parentId || null,
-      kind: d.kind || 'comment',
-      author: users.get(d.authorId),
-      text: d.text || '',
-      createdAt: d.createdAt || core.idTime(d.id),
-      likeCount: core.count(d.likeCount),
-      liked: likeSnaps[i].exists,
-      replyCount: core.count(d.replyCount),
-      challenge: d.kind === 'challenge' ? cards.get(d.challengeId) || null : null
-    }))
-    .filter((c) => c.kind !== 'challenge' || c.challenge);
+  return visible.map((d, i) => ({
+    id: d.id,
+    postId: d.postId,
+    parentId: d.parentId || null,
+    author: users.get(d.authorId),
+    text: d.text || '',
+    mentions: mentions.wire(d.mentions),
+    createdAt: d.createdAt || core.idTime(d.id),
+    likeCount: core.count(d.likeCount),
+    liked: likeSnaps[i].exists,
+    replyCount: core.count(d.replyCount)
+  }));
 }
 
 // One page of top-level comments (oldest first), each with its replies.
@@ -158,42 +162,11 @@ async function dropLike(io, marker) {
   }
 }
 
-// ── Challenge cards ────────────────────────────────────────────────────────
+// ── Debate cards ───────────────────────────────────────────────────────────
 
-/** Adds the "Challenge sent" card to a post's thread and shows it to everyone there. */
-async function addChallengeCard(io, { postId, challengeId, fromId }) {
-  const now = Date.now();
-  const card = {
-    id: core.newId(now),
-    postId,
-    parentId: null,
-    depth: 0,
-    authorId: fromId,
-    text: '',
-    createdAt: now,
-    likeCount: 0,
-    replyCount: 0,
-    kind: 'challenge',
-    challengeId
-  };
-  await ref(card.id).create(card);
-  if (io) {
-    const [wire] = await hydrate([card], fromId);
-    if (wire) {
-      // `reminding` is per viewer; everyone else starts without one.
-      io.to(threadRoom(postId)).emit('threadEvent', {
-        postId,
-        type: 'comment',
-        comment: { ...wire, liked: false, replies: [], challenge: { ...wire.challenge, reminding: false } }
-      });
-    }
-  }
-  return card.id;
-}
-
-/** Tells an open thread that a challenge on it changed (accepted, declined, expired). */
-function pushChallenge(io, postId, challenge) {
-  if (io && postId) io.to(threadRoom(postId)).emit('threadEvent', { postId, type: 'challenge', challenge });
+/** Shows an open thread a debate that just started from it, or that debate's latest state. */
+function pushDebate(io, postId, debate) {
+  if (io && postId) io.to(threadRoom(postId)).emit('threadEvent', { postId, type: 'debate', debate });
 }
 
 // ── Socket events ──────────────────────────────────────────────────────────
@@ -202,12 +175,13 @@ function register({ io, socket, on, userId }) {
   on('threadOpen', async (payload) => {
     const postId = core.requireId(payload.postId);
     const cfg = (await core.loadSocialConfig()).content;
-    const [post, comments] = await Promise.all([
+    const [post, comments, debates] = await Promise.all([
       posts.hydrateOne(postId, userId),
-      page(postId, null, userId, cfg.commentsPageSize)
+      page(postId, null, userId, cfg.commentsPageSize),
+      require('./challenges').postCards(postId, userId)
     ]);
     await socket.join(threadRoom(postId));
-    return { post, ...comments };
+    return { post, ...comments, debates };
   });
 
   on('threadClose', async (payload) => {
@@ -247,6 +221,7 @@ function register({ io, socket, on, userId }) {
     const wait = await core.cooldown('comment', userId, cfg.commentCooldownSeconds * 1000);
     if (wait > 0) throw core.clientError('rate_limited', { retryInMs: wait });
 
+    const mentioned = await mentions.resolve(text);
     const now = Date.now();
     const comment = {
       id: core.newId(now),
@@ -255,6 +230,7 @@ function register({ io, socket, on, userId }) {
       depth: parent ? 1 : 0,
       authorId: userId,
       text,
+      mentions: mentioned,
       createdAt: now,
       likeCount: 0,
       replyCount: 0,
@@ -285,6 +261,14 @@ function register({ io, socket, on, userId }) {
     if (!replyTo || replyTo.authorId !== post.authorId) {
       notifications.notify(io, post.authorId, { type: 'comment', actorId: userId, postId, commentId: comment.id, text: quote });
     }
+    // The post's author and the person replied to have just been told.
+    mentions.notify(io, mentioned, {
+      actorId: userId,
+      skip: [post.authorId, replyTo && replyTo.authorId],
+      postId,
+      commentId: comment.id,
+      text: quote
+    });
     return { comment: out };
   });
 
@@ -373,4 +357,4 @@ function register({ io, socket, on, userId }) {
   });
 }
 
-module.exports = { register, addChallengeCard, pushChallenge, threadRoom, ref, removeComment, dropLike };
+module.exports = { register, pushDebate, threadRoom, ref, removeComment, dropLike };

@@ -1,8 +1,10 @@
 // social/posts.js — posts, the two feeds, likes and reposts.
 //
 //   posts/{id}
-//     kind 'post':   id, authorId, text, createdAt (ms), likeCount,
-//                    repostCount, commentCount, debateCount
+//     kind 'post':   id, authorId, text, mentions [{ handle, userId }],
+//                    createdAt (ms), likeCount, repostCount, commentCount,
+//                    debateCount (one-on-one debates that started from the
+//                    post or its comments: accepted challenges only)
 //     kind 'repost': id, authorId (who reposted), repostOf (post id), createdAt
 //   postLikes/{postId}_{uid}     { postId, userId, createdAt }
 //   postReposts/{postId}_{uid}   { postId, userId, entryId, createdAt }
@@ -31,6 +33,7 @@
 const crypto = require('crypto');
 const core = require('./core');
 const notifications = require('./notifications');
+const mentions = require('./mentions');
 const { followingIds } = require('./follows');
 
 const POSTS = 'posts';
@@ -120,6 +123,7 @@ async function hydrate(entries, viewerId) {
     entryId: entry.id,
     author: users.get(post.authorId),
     text: post.text,
+    mentions: mentions.wire(post.mentions),
     createdAt: post.createdAt || core.idTime(post.id),
     ...countsOf(post),
     liked: likeSnaps[i].exists,
@@ -350,12 +354,14 @@ function register({ io, socket, on, userId }) {
     const wait = await core.cooldown('post', userId, cfg.postCooldownSeconds * 1000);
     if (wait > 0) throw core.clientError('rate_limited', { retryInMs: wait });
 
+    const mentioned = await mentions.resolve(text);
     const now = Date.now();
     const post = {
       id: core.newId(now),
       kind: 'post',
       authorId: userId,
       text,
+      mentions: mentioned,
       createdAt: now,
       likeCount: 0,
       repostCount: 0,
@@ -365,6 +371,7 @@ function register({ io, socket, on, userId }) {
     await postRef(post.id).create(post);
     windowCache.at = 0; // the next For you request ranks again, with this post
     socket.to(core.ROOM_ALL).emit('postCreated', { id: post.id, authorId: userId });
+    mentions.notify(io, mentioned, { actorId: userId, postId: post.id, text: core.clip(text, 140) });
     const [wire] = await hydrate([post], userId);
     return { post: wire };
   });
@@ -458,7 +465,22 @@ function register({ io, socket, on, userId }) {
         }
       }
     });
-    if (result.changed) pushCounts(io, postId);
+    if (result.changed) {
+      pushCounts(io, postId);
+      // One notification per person and post; undoing the repost takes it back.
+      const key = `${postId}_${userId}`;
+      if (turnOn) {
+        notifications.notify(io, result.authorId, {
+          type: 'repost',
+          actorId: userId,
+          key,
+          postId,
+          text: core.clip(post.text, 140)
+        });
+      } else {
+        notifications.retract(io, result.authorId, 'repost', key);
+      }
+    }
     return { reposted: turnOn, repostCount: result.count };
   });
 }

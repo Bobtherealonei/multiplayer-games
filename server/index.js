@@ -69,7 +69,7 @@ const matchmaking = new Matchmaking(gameManager, io, lobbyManager);
 lobbyManager.matchmaking = matchmaking;
 
 // Bump this on every deploy-relevant change so `/` confirms what Render runs.
-const SERVER_VERSION = 'social-3';
+const SERVER_VERSION = 'social-4';
 
 // Health check (also used by Render's healthcheck pings).
 app.get('/', (req, res) => {
@@ -395,9 +395,10 @@ io.on('connection', async (socket) => {
   });
 });
 
-// Background work for the social features: the one-on-one debate turn
-// clock, challenge expiry and the midnight topic change. Every instance
-// runs it; Redis locks keep each step from happening twice.
+// Background work for the social features: one-on-one debate deadlines,
+// reminders and AI-judge verdicts, challenge expiry and the midnight topic
+// change. Every instance runs it; Redis locks keep each step from
+// happening twice.
 social.start(io);
 
 const PORT = process.env.PORT || 3000;

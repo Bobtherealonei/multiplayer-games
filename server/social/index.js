@@ -2,9 +2,9 @@
 //
 // `register` runs once per connection, before anything is awaited, so the
 // handlers are in place for the first request the app sends. `start` runs
-// once per instance and starts the background work: the debate turn clock,
-// challenge expiry, the midnight topic change, and cleaning up after
-// deleted accounts.
+// once per instance and starts the background work: one-on-one debate
+// deadlines, reminders and verdicts, challenge expiry, the midnight topic
+// change, and cleaning up after deleted accounts.
 
 const core = require('./core');
 
