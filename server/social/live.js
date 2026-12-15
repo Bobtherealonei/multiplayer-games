@@ -28,6 +28,7 @@
 //   liveJoin     { topicId? }                     → state + { messages, next } and joins the stream
 //   liveLeave
 //   liveSide     { side }                         → { side, support, oppose, debating }
+//     (each person picks once per day; switching sides is not allowed)
 //   liveHistory  { topicId, cursor }              → { messages, next }   (older messages)
 //   liveSend     { topicId, text, replyToId? }    → { message, cooldownMs }
 //   liveAgree    { topicId, messageId, on }       → { agreed, agreeCount }
@@ -378,8 +379,8 @@ function register({ io, socket, on, userId }) {
       const [topicSnap, mine] = await tx.getAll(topicRef(topic.id), sideRef(topic.id, userId));
       const now = counts(topicSnap.data() || {});
       const previous = mine.exists ? validSide(mine.get('side')) : null;
-      if (previous !== side) {
-        if (previous) now[previous] = Math.max(0, now[previous] - 1);
+      if (previous && previous !== side) throw core.clientError('side_locked');
+      if (!previous) {
         now[side] += 1;
         tx.set(sideRef(topic.id, userId), { side, updatedAt: Date.now() });
         tx.set(topicRef(topic.id), { supportCount: now.support, opposeCount: now.oppose }, { merge: true });

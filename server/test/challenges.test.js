@@ -333,6 +333,16 @@ describe('challenges are private until they are accepted', { skip }, () => {
     forbidJudge();
   });
 
+  test('the live debate side is locked once you pick', async () => {
+    await h.useLiveTopic();
+    const voter = h.connect(14);
+    const picked = await ok(voter, 'liveSide', { side: 'support' });
+    assert.equal(picked.side, 'support');
+    assert.equal(picked.support, 1);
+    await ok(voter, 'liveSide', { side: 'support' });
+    await refused(voter, 'liveSide', { side: 'oppose' }, 'side_locked');
+  });
+
   test('a challenge from a live debate message: nothing in the stream until it is accepted, then a debate card', async () => {
     const topic = await h.useLiveTopic();
     const speaker = h.connect(10);
